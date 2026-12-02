@@ -10,7 +10,8 @@ import torch
 from PIL import Image
 from transformers import AutoModelForImageSegmentation
 
-from alpha_bleed import alpha_bleed_pixelfix
+sys.path.insert(0, r"C:\Users\undeu\Desktop\GIthub\Jeux roblox\scratch_addict\tools")
+from process_2d_assets import alpha_bleed_pixelfix
 
 BIREFNET_REPO = "ZhengPeng7/BiRefNet"
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -106,10 +107,12 @@ def trim_unsupported_black_shadows(
     a_patch: np.ndarray,
     lum_a: np.ndarray,
     lum_b: np.ndarray,
+    d_shadow: np.ndarray | None = None,
 ) -> np.ndarray:
     """
-    Strip hard-edged pitch-black ink floor shadows projecting laterally outside the prop body
-    in the bottom 28% of the bounding box (where upper 15%-72% columns have no body mass).
+    Strip low-confidence pitch-black floor shadow smudges projecting laterally outside the prop body
+    in the bottom 28% of the bounding box, while NEVER slicing off high-confidence solid black
+    object parts (e.g. black panther paws/tail where BiRefNet alpha >= 0.85).
     """
     fg = alpha_f > 0.35
     ys, xs = np.where(fg)
@@ -134,11 +137,11 @@ def trim_unsupported_black_shadows(
 
     max_rgb = np.max(a_patch, axis=2).astype(np.float32)
     k = (lum_a + 1.0) / (lum_b + 1.0)
-    black_shadow_cand = fg & bot_band & (max_rgb < 48.0) & (k < 0.78) & no_body_above
+    black_shadow_cand = fg & bot_band & (max_rgb < 48.0) & (k < 0.78) & no_body_above & (alpha_f < 0.82)
     if not np.any(black_shadow_cand):
         return alpha_f
 
-    hatch_region = (fg & bot_band & (max_rgb < 58.0) & (k < 0.85) & no_body_above).astype(np.uint8)
+    hatch_region = (fg & bot_band & (max_rgb < 58.0) & (k < 0.85) & no_body_above & (alpha_f < 0.85)).astype(np.uint8)
     bn, blbls, bstats, _ = cv2.connectedComponentsWithStats(hatch_region, 8)
     out = alpha_f.copy()
     for bi in range(1, bn):
@@ -146,8 +149,127 @@ def trim_unsupported_black_shadows(
         ba = int(bstats[bi, cv2.CC_STAT_AREA])
         b_mask = blbls == bi
         if ba >= 30 and bw >= 18 and np.any(b_mask & black_shadow_cand):
+            if float(np.percentile(alpha_f[b_mask], 75)) >= 0.85:
+                continue
+            if d_shadow is not None and float(np.median(d_shadow[b_mask])) >= 24.0:
+                continue
             out[b_mask] = 0.0
     return out
+
+
+def punch_shaded_floor_holes(
+    solid_alpha: np.ndarray,
+    a_patch: np.ndarray,
+    b_patch: np.ndarray,
+    new_edge: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Remove darkened background floor (e.g. carpet inside desk kneeholes / under table legs)
+    from solid_alpha, and return (clean_solid_alpha, shaded_floor_strength).
+    """
+    b_f = b_patch.astype(np.float32)
+    a_f = a_patch.astype(np.float32)
+    lum_b = cv2.cvtColor(b_patch, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    lum_a = cv2.cvtColor(a_patch, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    k = (lum_a + 1.0) / (lum_b + 1.0)
+    predicted = np.clip(b_f * k[:, :, None], 0.0, 255.0)
+    d_shadow = np.linalg.norm(a_f - predicted, axis=2)
+
+    lab_pred = cv2.cvtColor(predicted.astype(np.uint8), cv2.COLOR_RGB2Lab).astype(np.float32)
+    lab_a = cv2.cvtColor(a_patch, cv2.COLOR_RGB2Lab).astype(np.float32)
+    delta_chroma = np.hypot(lab_a[:, :, 1] - lab_pred[:, :, 1], lab_a[:, :, 2] - lab_pred[:, :, 2])
+
+    # True pitch-black ink/fur (e.g. panther) has lum_a < 22 and k < 0.14 on mid-tone floors
+    is_shaded_floor = (
+        (k >= 0.18)
+        & (k <= 0.94)
+        & (lum_a >= 22.0)
+        & (d_shadow < 22.0)
+        & (delta_chroma < 14.0)
+        & (~new_edge)
+    )
+
+    ys, _ = np.where(solid_alpha > 0.35)
+    clean_alpha = solid_alpha.copy()
+    if len(ys) > 0:
+        y_cut = int(ys.min() + 0.35 * (ys.max() - ys.min()))
+        cand = is_shaded_floor.copy()
+        cand[:y_cut, :] = False
+        # Flood-fill from exterior (solid_alpha < 0.35) through cand so enclosed kneeholes
+        # open to the bottom floor are punched out, while solid interior wood panels stay intact.
+        ext_seed = (solid_alpha < 0.35)
+        passable = (ext_seed | cand).astype(np.uint8)
+        n, lbls, stats, _ = cv2.connectedComponentsWithStats(passable, 4)
+        ph, pw = solid_alpha.shape
+        for i in range(1, n):
+            x0 = int(stats[i, cv2.CC_STAT_LEFT])
+            y0 = int(stats[i, cv2.CC_STAT_TOP])
+            x1 = x0 + int(stats[i, cv2.CC_STAT_WIDTH])
+            y1 = y0 + int(stats[i, cv2.CC_STAT_HEIGHT])
+            touches_border = (x0 == 0) or (y0 == 0) or (x1 >= pw) or (y1 >= ph)
+            if touches_border:
+                hole = (lbls == i) & cand
+                if int(np.sum(hole)) >= 45:
+                    clean_alpha[hole] = 0.0
+
+    shadow_strength = np.where(
+        is_shaded_floor & (k < 0.88),
+        np.clip((0.92 - k) * 0.65, 0.0, 0.42),
+        0.0,
+    )
+    return clean_alpha, shadow_strength.astype(np.float32)
+
+
+def build_semi_transparent_floor_shadow(
+    solid_rgba: np.ndarray,
+    shadow_strength: np.ndarray,
+) -> np.ndarray:
+    """
+    Combine extracted floor cast shadow + grounded contact AO shadow inside a 32px floor halo
+    around the prop ground contact base (bottom 18% of solid_alpha), and composite neutral
+    shadow ink RGBA(12, 10, 18, a=0..110) strictly underneath the de-fringed solid_rgba.
+    """
+    ph, pw = solid_rgba.shape[:2]
+    fg_a = solid_rgba[:, :, 3].astype(np.float32) / 255.0
+    fg_rgb = solid_rgba[:, :, :3].astype(np.float32)
+    fg_bin = fg_a > 0.35
+    ys, _ = np.where(fg_bin)
+    if len(ys) == 0:
+        return solid_rgba
+
+    y_min, y_max = int(ys.min()), int(ys.max())
+    prop_h = max(1, y_max - y_min + 1)
+
+    base_y0 = max(0, y_max - int(0.18 * prop_h))
+    base_mask = fg_bin.copy()
+    base_mask[:base_y0, :] = False
+
+    dist_to_base = cv2.distanceTransform((~base_mask).astype(np.uint8), cv2.DIST_L2, 5)
+    halo_mask = (dist_to_base <= 32.0).astype(np.float32)
+    halo_mask[: max(0, y_max - int(0.24 * prop_h)), :] = 0.0
+    alpha_cast = shadow_strength * halo_mask
+
+    foot_y0 = max(0, y_max - max(2, int(0.10 * prop_h)))
+    foot_mask = np.zeros((ph, pw), dtype=np.float32)
+    foot_mask[foot_y0 : y_max + 1, :] = fg_bin[foot_y0 : y_max + 1, :].astype(np.float32)
+    shifted_foot = np.zeros((ph, pw), dtype=np.float32)
+    if ph > 4:
+        shifted_foot[4:, :] = foot_mask[:-4, :]
+    ao_blur = cv2.GaussianBlur(shifted_foot, (0, 0), sigmaX=4.5, sigmaY=4.5)
+    ao_peak = max(0.25, float(ao_blur.max()))
+    alpha_ao = np.clip((ao_blur / ao_peak) * 0.36, 0.0, 0.36)
+
+    sh_a = np.clip(np.maximum(alpha_cast, alpha_ao), 0.0, 110.0 / 255.0)
+    sh_rgb = np.array([12.0, 10.0, 18.0], dtype=np.float32)
+
+    out_a = fg_a + sh_a * (1.0 - fg_a)
+    numer = fg_rgb * fg_a[:, :, None] + sh_rgb[None, None, :] * (sh_a * (1.0 - fg_a))[:, :, None]
+    out_rgb = np.where(out_a[:, :, None] > 1e-5, numer / np.maximum(out_a[:, :, None], 1e-5), 0.0)
+
+    out_rgba = np.zeros((ph, pw, 4), dtype=np.uint8)
+    out_rgba[:, :, :3] = np.clip(np.round(out_rgb), 0, 255).astype(np.uint8)
+    out_rgba[:, :, 3] = np.clip(np.round(out_a * 255.0), 0, 255).astype(np.uint8)
+    return out_rgba
 
 
 def audit_cutout_rgba(
@@ -207,6 +329,9 @@ def extract_prop_birefnet_superposition(
     after_rgb: np.ndarray,
     window: tuple[int, int, int, int],
     target: tuple[int, int, int, int],
+    pad_inset: bool = True,
+    bake_shadow: bool = True,
+    exclusion_mask: np.ndarray | None = None,
 ) -> tuple[Image.Image, dict[str, int], dict[str, float | int | bool]]:
     """
     Differential BiRefNet + Superposition extraction:
@@ -216,7 +341,7 @@ def extract_prop_birefnet_superposition(
     - Snaps outer fringes to dark comic ink outlines and runs alpha_bleed_pixelfix.
     """
     wx0, wy0, wx1, wy1 = window
-    sx0, sy0, sx1, sy1 = wx0 + 4, wy0 + 4, wx1 - 4, wy1 - 4
+    sx0, sy0, sx1, sy1 = (wx0 + 4, wy0 + 4, wx1 - 4, wy1 - 4) if pad_inset else (wx0, wy0, wx1, wy1)
     b_patch = before_rgb[sy0:sy1, sx0:sx1]
     a_patch = after_rgb[sy0:sy1, sx0:sx1]
     ph, pw = b_patch.shape[:2]
@@ -241,6 +366,9 @@ def extract_prop_birefnet_superposition(
 
     # Keep raw alpha_after intact at pixel level (no pixel-wise unchanged_room hole punching!)
     fused_alpha = alpha_after.copy()
+    if exclusion_mask is not None:
+        ex_patch = exclusion_mask[sy0:sy1, sx0:sx1]
+        fused_alpha = np.where(ex_patch, 0.0, fused_alpha)
 
     # Suppress soft floor cast shadows outside strong matte core
     k = (lum_a + 1.0) / (lum_b + 1.0)
@@ -315,14 +443,19 @@ def extract_prop_birefnet_superposition(
         kept_mask[lbls == largest] = True
 
     final_alpha = np.where(kept_mask, fused_alpha, 0.0)
-    final_alpha = trim_unsupported_black_shadows(final_alpha, a_patch, lum_a, lum_b)
+    final_alpha = trim_unsupported_black_shadows(final_alpha, a_patch, lum_a, lum_b, d_shadow=d_shadow)
     final_alpha = snap_alpha_to_ink_outline(final_alpha, a_patch, b_patch)
+    final_alpha, shadow_strength = punch_shaded_floor_holes(final_alpha, a_patch, b_patch, new_edge)
 
     alpha_u8 = np.clip(np.round(final_alpha * 255.0), 0, 255).astype(np.uint8)
-    rgba = np.dstack([a_patch, alpha_u8])
-    rgba = alpha_bleed_pixelfix(rgba, iterations=6)
+    solid_rgba = np.dstack([a_patch, alpha_u8])
+    solid_rgba = alpha_bleed_pixelfix(solid_rgba, iterations=6)
+    if bake_shadow:
+        rgba = build_semi_transparent_floor_shadow(solid_rgba, shadow_strength)
+    else:
+        rgba = solid_rgba
 
-    ys, xs = np.where(rgba[:, :, 3] > 12)
+    ys, xs = np.where(rgba[:, :, 3] > 6)
     if len(xs) == 0 or len(ys) == 0:
         crop_x0, crop_y0, crop_x1, crop_y1 = 0, 0, pw, ph
     else:
@@ -341,6 +474,166 @@ def extract_prop_birefnet_superposition(
         "h": crop_y1 - crop_y0,
     }
     return cropped, placement, audit
+
+
+
+def extract_by_background_diff(
+    sess,
+    before_rgb: np.ndarray,
+    after_rgb: np.ndarray,
+    pin_xy: tuple[int, int] | None = None,
+    margin: int = 64,
+) -> tuple[Image.Image, dict[str, int], dict[str, float | int | bool]]:
+    """
+    Full-frame 1280x720 background-deletion extractor (v7):
+    1. Compare full after_rgb against before_rgb (s1.png) to dynamically locate the added item.
+    2. Expand bounding box by +margin (default 64px) so paws/wings/tails never clip.
+    3. Run BiRefNet + superposition deletion of pre-existing s1.png features + alpha_bleed_pixelfix.
+    4. Return tight RGBA cutout + exact native 1280x720 (x0, y0, w, h) placement + audit.
+    """
+    H, W = before_rgb.shape[:2]
+    b_f = before_rgb.astype(np.float32)
+    a_f = after_rgb.astype(np.float32)
+    diff_l2 = np.linalg.norm(a_f - b_f, axis=2)
+
+    lab_b = cv2.cvtColor(before_rgb, cv2.COLOR_RGB2Lab).astype(np.float32)
+    lab_a = cv2.cvtColor(after_rgb, cv2.COLOR_RGB2Lab).astype(np.float32)
+    delta_chroma = np.hypot(lab_a[:, :, 1] - lab_b[:, :, 1], lab_a[:, :, 2] - lab_b[:, :, 2])
+
+    raw_diff = ((diff_l2 > 30.0) | (delta_chroma > 15.0)).astype(np.uint8)
+    raw_diff = cv2.morphologyEx(raw_diff, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
+
+    n, lbls, stats, centroids = cv2.connectedComponentsWithStats(raw_diff, 8)
+    valid_idxs = [i for i in range(1, n) if int(stats[i, cv2.CC_STAT_AREA]) >= 120]
+
+    sel_mask = np.zeros((H, W), dtype=bool)
+    if valid_idxs:
+        if pin_xy is not None:
+            px, py = pin_xy
+            best_i = max(
+                valid_idxs,
+                key=lambda i: int(stats[i, cv2.CC_STAT_AREA]) / (1.0 + np.hypot(centroids[i][0] - px, centroids[i][1] - py) / 140.0),
+            )
+        else:
+            best_i = max(valid_idxs, key=lambda i: int(stats[i, cv2.CC_STAT_AREA]))
+
+        bx0 = int(stats[best_i, cv2.CC_STAT_LEFT])
+        by0 = int(stats[best_i, cv2.CC_STAT_TOP])
+        bx1 = bx0 + int(stats[best_i, cv2.CC_STAT_WIDTH])
+        by1 = by0 + int(stats[best_i, cv2.CC_STAT_HEIGHT])
+        sel_mask[lbls == best_i] = True
+
+        for i in valid_idxs:
+            if i == best_i:
+                continue
+            cx0 = int(stats[i, cv2.CC_STAT_LEFT])
+            cy0 = int(stats[i, cv2.CC_STAT_TOP])
+            cx1 = cx0 + int(stats[i, cv2.CC_STAT_WIDTH])
+            cy1 = cy0 + int(stats[i, cv2.CC_STAT_HEIGHT])
+            dx = max(0, cx0 - bx1, bx0 - cx1)
+            dy = max(0, cy0 - by1, by0 - cy1)
+            if dx <= 80 and dy <= 80:
+                sel_mask[lbls == i] = True
+
+    ys, xs = np.where(sel_mask)
+    if len(xs) == 0 or len(ys) == 0:
+        dyn_win = (0, 0, W, H)
+        dyn_tgt = (margin, margin, W - margin, H - margin)
+    else:
+        tx0, ty0, tx1, ty1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+        wx0 = max(0, tx0 - margin)
+        wy0 = max(0, ty0 - margin)
+        wx1 = min(W, tx1 + margin)
+        wy1 = min(H, ty1 + margin)
+        dyn_win = (wx0, wy0, wx1, wy1)
+        dyn_tgt = (tx0, ty0, tx1, ty1)
+
+    return extract_prop_birefnet_superposition(
+        sess,
+        before_rgb,
+        after_rgb,
+        window=dyn_win,
+        target=dyn_tgt,
+        pad_inset=False,
+    )
+
+
+def extract_tier_scene_4props(
+    sess,
+    before_rgb: np.ndarray,
+    after_rgb: np.ndarray,
+    lane_pins: dict[str, tuple[int, int]],
+    pad: int = 48,
+) -> dict[str, tuple[Image.Image, dict[str, int], dict[str, float | int | bool]]]:
+    """
+    Segment a 1280x720 simultaneous 4-prop Tier scene against before_rgb, assign each changed
+    foreground island to its corresponding slot lane, verify zero inter-slot mask overlap,
+    and run the Two-Layer Shadow-Aware extractor on each island.
+    """
+    H, W = before_rgb.shape[:2]
+    b_f = before_rgb.astype(np.float32)
+    a_f = after_rgb.astype(np.float32)
+    diff_l2 = np.linalg.norm(a_f - b_f, axis=2)
+
+    lab_b = cv2.cvtColor(before_rgb, cv2.COLOR_RGB2Lab).astype(np.float32)
+    lab_a = cv2.cvtColor(after_rgb, cv2.COLOR_RGB2Lab).astype(np.float32)
+    delta_chroma = np.hypot(lab_a[:, :, 1] - lab_b[:, :, 1], lab_a[:, :, 2] - lab_b[:, :, 2])
+
+    raw_diff = ((diff_l2 > 28.0) | (delta_chroma > 15.0)).astype(np.uint8)
+    raw_diff = cv2.morphologyEx(raw_diff, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
+
+    n, lbls, stats, centroids = cv2.connectedComponentsWithStats(raw_diff, 8)
+    valid_idxs = [i for i in range(1, n) if int(stats[i, cv2.CC_STAT_AREA]) >= 120]
+
+    ordered_slots = sorted(lane_pins.keys(), key=lambda s: lane_pins[s][0])
+    mids = [
+        0.5 * (lane_pins[ordered_slots[k]][0] + lane_pins[ordered_slots[k + 1]][0])
+        for k in range(len(ordered_slots) - 1)
+    ]
+
+    slot_masks = {s: np.zeros((H, W), dtype=bool) for s in lane_pins}
+    for i in valid_idxs:
+        cx = float(centroids[i][0])
+        lane_idx = 0
+        while lane_idx < len(mids) and cx >= mids[lane_idx]:
+            lane_idx += 1
+        assigned_slot = ordered_slots[lane_idx]
+        slot_masks[assigned_slot] |= (lbls == i)
+
+    results: dict[str, tuple[Image.Image, dict[str, int], dict[str, float | int | bool]]] = {}
+    for slot, (px, py) in lane_pins.items():
+        s_mask = slot_masks[slot]
+        ys, xs = np.where(s_mask)
+        if len(xs) == 0 or len(ys) == 0:
+            tx0, ty0 = max(0, px - 120), max(0, py - 240)
+            tx1, ty1 = min(W, px + 120), min(H, py + 20)
+        else:
+            tx0, ty0, tx1, ty1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+        wx0 = max(0, tx0 - pad)
+        wy0 = max(0, ty0 - pad)
+        wx1 = min(W, tx1 + pad)
+        wy1 = min(H, ty1 + pad)
+
+        other_mask = np.zeros((H, W), dtype=bool)
+        for o_slot, o_mask in slot_masks.items():
+            if o_slot != slot:
+                other_mask |= o_mask
+        if np.any(other_mask):
+            other_mask = cv2.dilate(other_mask.astype(np.uint8), np.ones((7, 7), np.uint8), iterations=1) > 0
+
+        cut_img, placement, audit = extract_prop_birefnet_superposition(
+            sess,
+            before_rgb,
+            after_rgb,
+            window=(wx0, wy0, wx1, wy1),
+            target=(tx0, ty0, tx1, ty1),
+            pad_inset=False,
+            bake_shadow=True,
+            exclusion_mask=other_mask,
+        )
+        results[slot] = (cut_img, placement, audit)
+    return results
 
 
 def run_self_test() -> int:
@@ -404,38 +697,9 @@ def run_self_test() -> int:
     return 0
 
 
-def run_cli_pair(before_path: Path, after_path: Path, out_path: Path) -> int:
-    b_rgb = np.array(Image.open(before_path).convert("RGB"))
-    a_rgb = np.array(Image.open(after_path).convert("RGB").resize((b_rgb.shape[1], b_rgb.shape[0]), Image.Resampling.LANCZOS))
-    h, w = b_rgb.shape[:2]
-    diff = np.linalg.norm(a_rgb.astype(np.float32) - b_rgb.astype(np.float32), axis=2) > 36.0
-    ys, xs = np.where(diff)
-    if len(xs) > 0:
-        wx0 = max(0, int(xs.min()) - 80)
-        wy0 = max(0, int(ys.min()) - 80)
-        wx1 = min(w, int(xs.max()) + 80)
-        wy1 = min(h, int(ys.max()) + 80)
-    else:
-        wx0, wy0, wx1, wy1 = 0, 0, w, h
-    win = (wx0, wy0, wx1, wy1)
-    tgt = (wx0 + 16, wy0 + 16, wx1 - 16, wy1 - 16)
-    sess = load_birefnet_session()
-    cut, pos, audit = extract_prop_birefnet_superposition(sess, b_rgb, a_rgb, win, tgt)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    cut.save(out_path, format="PNG", optimize=True)
-    print(f"[SAVED] {out_path} pos={pos} audit={audit}")
-    return 0
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--before", type=Path, help="Empty before/room PNG")
-    parser.add_argument("--after", type=Path, help="After PNG with generated object")
-    parser.add_argument("--out", type=Path, help="Output RGBA PNG path")
     args = parser.parse_args()
     if args.self_test:
         raise SystemExit(run_self_test())
-    if args.before and args.after and args.out:
-        raise SystemExit(run_cli_pair(args.before, args.after, args.out))
-    parser.print_help()
